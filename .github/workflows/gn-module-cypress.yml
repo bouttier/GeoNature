@@ -1,0 +1,157 @@
+name: Run Cypress against GeoNature module
+
+on:
+  workflow_call:
+    inputs:
+      geonature_repo:
+        description: "Le dépot de GeoNature à utiliser"
+        default: "pnx-si/geonature"
+        required: false
+        type: string
+      geonature_ref:
+        description: "La branche, tag ou SHA de GeoNature à utiliser"
+        default: "develop"
+        required: false
+        type: string
+      module_code:
+        description: "Code du module GeoNature (ex. MONITORINGS), utilisé pour son installation et pour le lien frontend/external_modules/<code en minuscules>"
+        required: true
+        type: string
+      spec:
+        description: "Specs Cypress à lancer, relatives à frontend/ de GeoNature, séparées par des virgules (ex. external_modules/monitorings/cypress/e2e/*-spec.js)"
+        required: true
+        type: string
+      setup_commands:
+        description: "Commandes shell lancées après la mise à jour des bases de données et avant le démarrage de l'API (ex. installation d'un sous-module)"
+        default: ""
+        required: false
+        type: string
+      db_image:
+        description: "Image Docker de la base de données GeoNature utilisée par les tests"
+        default: "ghcr.io/pnx-si/geonature-db:latest"
+        required: false
+        type: string
+
+jobs:
+  cypress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    name: Cypress ${{ inputs.module_code }}
+
+    services:
+      postgres:
+        image: ${{ inputs.db_image }}
+        env:
+          POSTGRES_DB: geonature2db
+          POSTGRES_PASSWORD: geonatadmin
+          POSTGRES_USER: geonatadmin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      GEONATURE_CONFIG_FILE: ${{ github.workspace }}/config/test_config.toml
+      MODULE_DIR: ${{ github.workspace }}/extra/${{ github.event.repository.name }}
+
+    steps:
+      - name: Clone GeoNature
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.geonature_repo }}
+          ref: ${{ inputs.geonature_ref }}
+          submodules: recursive
+      - name: Clone ${{ github.event.repository.name }} module
+        uses: actions/checkout@v6
+        with:
+          path: ${{ env.MODULE_DIR }}
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            backend/requirements-dev.txt
+      - name: Install GDAL
+        run: |
+          sudo apt update
+          sudo apt install -y libgdal-dev
+      - name: Install python dependencies
+        run: |
+          # Siblings resolve to their local backend/dependencies/* submodule checkout
+          # via [tool.uv.sources] in the root pyproject.toml (uv workspace).
+          uv pip install --system -e "..[tests,lint]"
+        working-directory: ./backend
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: frontend/.nvmrc
+      - name: Generate frontend config
+        run: |
+          cp ./config/settings.ini.sample ./config/settings.ini
+          ./install/05_install_frontend.sh --ci
+      - name: Install core modules
+        run: |
+          geonature install-gn-module contrib/occtax OCCTAX --build=false --upgrade-db=false
+          geonature install-gn-module contrib/gn_module_occhab OCCHAB --build=false --upgrade-db=false
+          geonature install-gn-module contrib/gn_module_validation VALIDATION --build=false --upgrade-db=false
+      - name: Install ${{ github.event.repository.name }} module
+        # Installe le backend (uv pip install -e), lie le frontend dans frontend/external_modules
+        # et installe ses dépendances npm, sans reconstruire le frontend ni migrer la base.
+        run: |
+          geonature install-gn-module "${{ env.MODULE_DIR }}" "${{ inputs.module_code }}" --build=false --upgrade-db=false
+      - name: Install databases
+        run: |
+          geonature db upgrade cypress-samples-test@head
+          geonature db autoupgrade
+          geonature upgrade-modules-db
+          geonature permissions supergrant --group --nom "Grp_admin" --yes
+          geonature db autoupgrade
+      - name: Run module setup commands
+        if: ${{ inputs.setup_commands != '' }}
+        run: ${{ inputs.setup_commands }}
+      - name: Run GeoNature backend
+        run: geonature dev_back &
+      - name: Run celery
+        run: celery -A geonature.celery_app:app worker &
+        working-directory: ./backend/geonature/
+      - name: Wait for GeoNature API
+        # Toute réponse HTTP suffit : on attend seulement que le serveur écoute.
+        run: curl --silent --output /dev/null --retry 60 --retry-delay 2 --retry-all-errors http://127.0.0.1:8000/
+      - name: Cypress run
+        uses: cypress-io/github-action@v7
+        with:
+          record: false
+          working-directory: ./frontend
+          start: npm run start
+          wait-on: http://127.0.0.1:4200
+          wait-on-timeout: 300
+          spec: ${{ inputs.spec }}
+
+      - name: Upload Cypress artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cypress-artifacts-${{ inputs.module_code }}
+          path: |
+            frontend/cypress/screenshots
+            frontend/cypress/videos
+          if-no-files-found: ignore
+          retention-days: 1
