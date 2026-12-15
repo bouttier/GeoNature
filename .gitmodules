@@ -12,8 +12,8 @@
     branch = develop
 [submodule "backend/dependencies/Utils-Flask-SQLAlchemy"]
 	path = backend/dependencies/Utils-Flask-SQLAlchemy
-	url = https://github.com/PnX-SI/Utils-Flask-SQLAlchemy
-    branch = develop
+	url = https://github.com/bouttier/Utils-Flask-SQLAlchemy
+	branch = fix/fr-numeric-collation
 [submodule "backend/dependencies/TaxHub"]
 	path = backend/dependencies/TaxHub
 	url = https://github.com/PnX-SI/TaxHub
